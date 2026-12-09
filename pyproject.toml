@@ -7,13 +7,20 @@ name = "talmorix"
 version = "1.0.0"
 description = "Automated Invoice Auditing and Micro Dollar Ledger Reconciliation over MCP"
 readme = "README.md"
-license = { text = "MIT" }
+license = { text = "Apache-2.0" }
 requires-python = ">=3.12"
 authors = [{ name = "Nahian Akhtar" }]
 dependencies = []
 
-[tool.pymodules]
-modules = ["app"]
+[project.scripts]
+talmorix = "app:main"
+
+[tool.setuptools]
+py-modules = ["app"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 120

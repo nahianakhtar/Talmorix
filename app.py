@@ -9,6 +9,7 @@ import math
 import os
 import sqlite3
 import sys
+import time
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_EVEN, Decimal
 from http import HTTPStatus
@@ -20,17 +21,22 @@ from urllib.parse import urlparse
 FREE_TIER_LIMIT = 20
 MICRO_SCALE = Decimal(1_000_000)
 MCP_PROTOCOL_VERSION = "2025-11-25"
+DEFAULT_STRUCTURING_THRESHOLD_MICRO = 10_000 * 1_000_000
+STRIPE_TOLERANCE_SECONDS = 300
 
 VERIFY_INVOICE_TOOL_SCHEMA: dict[str, Any] = {
     "name": "verify_invoice_batch",
     "description": (
         "Audit a batch of invoices using exact 128-bit micro-dollar Decimal ROUND_HALF_EVEN "
-        "arithmetic, SHA-256 duplicate detection, SHA-256 Merkle root generation, and Benford first-digit chi-square scoring."
+        "arithmetic, double-entry debit/credit leg checks, split-invoice structuring alerts, "
+        "vendor tax status checks, SHA-256 duplicate detection, SHA-256 Merkle root generation, "
+        "and Benford first-digit chi-square scoring."
     ),
     "inputSchema": {
         "type": "object",
         "required": ["invoices"],
         "properties": {
+            "structuring_threshold_usd": {"type": ["string", "number"]},
             "invoices": {
                 "type": "array",
                 "minItems": 1,
@@ -42,6 +48,9 @@ VERIFY_INVOICE_TOOL_SCHEMA: dict[str, Any] = {
                         "vendor": {"type": "string"},
                         "total_usd": {"type": ["string", "number"]},
                         "expected_usd": {"type": ["string", "number"]},
+                        "debit_usd": {"type": ["string", "number"]},
+                        "credit_usd": {"type": ["string", "number"]},
+                        "tin_verified": {"type": "boolean"},
                         "line_items": {
                             "type": "array",
                             "items": {
@@ -55,7 +64,7 @@ VERIFY_INVOICE_TOOL_SCHEMA: dict[str, Any] = {
                         },
                     },
                 },
-            }
+            },
         },
     },
 }
@@ -89,12 +98,25 @@ def merkle_root_hex(leaves: list[str]) -> str:
     return layer[0].hex()
 
 
-def verify_invoice_batch(invoices: list[dict[str, Any]]) -> dict[str, Any]:
+def verify_invoice_batch(
+    invoices: list[dict[str, Any]],
+    structuring_threshold_usd: str | float | None = None,
+) -> dict[str, Any]:
     if not invoices:
         raise ValueError("invoices list cannot be empty")
+    threshold_micro = (
+        to_micro_usd(structuring_threshold_usd)
+        if structuring_threshold_usd not in (None, "")
+        else DEFAULT_STRUCTURING_THRESHOLD_MICRO
+    )
+    lower_band_micro = (threshold_micro * 4) // 5
+
     seen_hashes: set[str] = set()
     duplicates: list[str] = []
     math_errors: list[dict[str, Any]] = []
+    double_entry_imbalances: list[dict[str, Any]] = []
+    unverified_tax_ids: list[str] = []
+    vendor_near_threshold: dict[str, list[str]] = {}
     leaves: list[str] = []
     total_micro = 0
     first_digit_counts = [0] * 9
@@ -102,6 +124,7 @@ def verify_invoice_batch(invoices: list[dict[str, Any]]) -> dict[str, Any]:
     for idx, inv in enumerate(invoices):
         inv_id = str(inv.get("id", f"ROW-{idx}"))
         vendor = str(inv.get("vendor", "UNKNOWN")).strip()
+        vendor_key = vendor.lower()
         stated_micro = to_micro_usd(inv["total_usd"])
         lines = inv.get("line_items") or []
         if lines:
@@ -132,7 +155,26 @@ def verify_invoice_batch(invoices: list[dict[str, Any]]) -> dict[str, Any]:
                     "drift_micro": str(stated_micro - expected_micro),
                 })
 
-        canonical = f"{inv_id}|{vendor.lower()}|{stated_micro}"
+        has_debit = inv.get("debit_usd") not in (None, "")
+        has_credit = inv.get("credit_usd") not in (None, "")
+        if has_debit or has_credit:
+            debit_micro = to_micro_usd(inv.get("debit_usd", 0) or 0)
+            credit_micro = to_micro_usd(inv.get("credit_usd", 0) or 0)
+            if debit_micro != credit_micro or debit_micro != stated_micro:
+                double_entry_imbalances.append({
+                    "id": inv_id,
+                    "debit_micro": str(debit_micro),
+                    "credit_micro": str(credit_micro),
+                    "stated_micro": str(stated_micro),
+                })
+
+        if inv.get("tin_verified") is False:
+            unverified_tax_ids.append(inv_id)
+
+        if threshold_micro > 0 and lower_band_micro <= stated_micro < threshold_micro:
+            vendor_near_threshold.setdefault(vendor_key, []).append(inv_id)
+
+        canonical = f"{inv_id}|{vendor_key}|{stated_micro}"
         digest = sha256_hex(canonical.encode("utf-8"))
         if digest in seen_hashes:
             duplicates.append(inv_id)
@@ -145,6 +187,12 @@ def verify_invoice_batch(invoices: list[dict[str, Any]]) -> dict[str, Any]:
             if lead and lead[0] in "123456789":
                 first_digit_counts[int(lead[0]) - 1] += 1
 
+    structuring_alerts = [
+        {"vendor": v_key, "invoice_ids": ids, "threshold_micro": str(threshold_micro)}
+        for v_key, ids in sorted(vendor_near_threshold.items())
+        if len(ids) >= 2
+    ]
+
     n_pos = sum(first_digit_counts)
     benford_chi2 = 0.0
     if n_pos > 0:
@@ -153,6 +201,14 @@ def verify_invoice_batch(invoices: list[dict[str, Any]]) -> dict[str, Any]:
             obs = first_digit_counts[d - 1]
             benford_chi2 += ((obs - exp) ** 2) / exp
 
+    is_clean = (
+        len(duplicates) == 0
+        and len(math_errors) == 0
+        and len(double_entry_imbalances) == 0
+        and len(unverified_tax_ids) == 0
+        and len(structuring_alerts) == 0
+    )
+
     return {
         "invoice_count": len(invoices),
         "total_micro_usd": str(total_micro),
@@ -160,8 +216,11 @@ def verify_invoice_batch(invoices: list[dict[str, Any]]) -> dict[str, Any]:
         "merkle_root_sha256": merkle_root_hex(leaves),
         "duplicate_ids": duplicates,
         "math_errors": math_errors,
+        "double_entry_imbalances": double_entry_imbalances,
+        "unverified_tax_ids": unverified_tax_ids,
+        "structuring_alerts": structuring_alerts,
         "benford_chi2": round(benford_chi2, 4),
-        "clean": len(duplicates) == 0 and len(math_errors) == 0,
+        "clean": is_clean,
     }
 
 
@@ -170,7 +229,19 @@ def load_invoices_from_file(path: Path) -> list[dict[str, Any]]:
         raise FileNotFoundError(f"Audit file not found: {path}")
     if path.suffix.lower() == ".csv":
         with path.open("r", encoding="utf-8", newline="") as handle:
-            return [dict(row) for row in csv.DictReader(handle)]
+            rows: list[dict[str, Any]] = []
+            for row in csv.DictReader(handle):
+                parsed = dict(row)
+                if "tin_verified" in parsed and isinstance(parsed["tin_verified"], str):
+                    val = parsed["tin_verified"].strip().lower()
+                    if val in {"true", "1", "yes"}:
+                        parsed["tin_verified"] = True
+                    elif val in {"false", "0", "no"}:
+                        parsed["tin_verified"] = False
+                    else:
+                        del parsed["tin_verified"]
+                rows.append(parsed)
+            return rows
     data = json.loads(path.read_text(encoding="utf-8"))
     if isinstance(data, list):
         return data
@@ -249,9 +320,50 @@ class MeteredStore:
             conn.commit()
 
 
-def verify_stripe_hmac(payload: bytes, sig_header: str, secret: str) -> bool:
-    expected = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, sig_header.strip())
+def verify_stripe_hmac(payload: bytes, sig_header: str, secret: str, now_ts: int | None = None) -> bool:
+    clean_secret = secret.strip()
+    clean_sig = sig_header.strip()
+    if not clean_secret or not clean_sig:
+        return False
+    if "v1=" in clean_sig and "t=" in clean_sig:
+        parts: dict[str, list[str]] = {}
+        for item in clean_sig.split(","):
+            if "=" in item:
+                k, v = item.split("=", 1)
+                parts.setdefault(k.strip(), []).append(v.strip())
+        ts_list = parts.get("t", [])
+        v1_list = parts.get("v1", [])
+        if not ts_list or not v1_list:
+            return False
+        try:
+            ts_int = int(ts_list[0])
+        except ValueError:
+            return False
+        ref_now = int(time.time()) if now_ts is None else now_ts
+        if abs(ref_now - ts_int) > STRIPE_TOLERANCE_SECONDS:
+            return False
+        signed_payload = f"{ts_int}.".encode() + payload
+        expected_v1 = hmac.new(clean_secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
+        return any(hmac.compare_digest(expected_v1, cand) for cand in v1_list)
+
+    expected = hmac.new(clean_secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, clean_sig)
+
+
+def extract_stripe_upgrade_fields(ev: dict[str, Any]) -> tuple[str, str, str]:
+    api_key = str(ev.get("api_key", "")).strip()
+    tier = str(ev.get("tier", "")).strip()
+    customer_id = str(ev.get("customer_id", "")).strip()
+    data_obj = (ev.get("data") or {}).get("object") if isinstance(ev.get("data"), dict) else None
+    if isinstance(data_obj, dict):
+        meta = data_obj.get("metadata") if isinstance(data_obj.get("metadata"), dict) else {}
+        if not api_key:
+            api_key = str(meta.get("api_key") or data_obj.get("client_reference_id") or "").strip()
+        if not tier:
+            tier = str(meta.get("tier") or "pro_monthly").strip()
+        if not customer_id:
+            customer_id = str(data_obj.get("customer") or "").strip()
+    return api_key, (tier or "pro_monthly"), customer_id
 
 
 def upgrade_plans_payload(payment_link: str) -> dict[str, str]:
@@ -286,6 +398,7 @@ def make_handler(store: MeteredStore, webhook_secret: str, payment_link: str) ->
                     HTTPStatus.OK,
                     {
                         "status": "ok",
+                        "service": "talmorix",
                         "mcp_protocol": MCP_PROTOCOL_VERSION,
                         "free_doc_limit": FREE_TIER_LIMIT,
                         "pricing": "$29/mo or $0.05/doc",
@@ -318,7 +431,7 @@ def make_handler(store: MeteredStore, webhook_secret: str, payment_link: str) ->
                         "result": {
                             "protocolVersion": MCP_PROTOCOL_VERSION,
                             "capabilities": {"tools": {"listChanged": False}},
-                            "serverInfo": {"name": "invoice-audit-mcp-saas", "version": "1.0.0"},
+                            "serverInfo": {"name": "talmorix", "version": "1.0.0"},
                         },
                     },
                 )
@@ -370,7 +483,7 @@ def make_handler(store: MeteredStore, webhook_secret: str, payment_link: str) ->
                     return
 
                 try:
-                    audit = verify_invoice_batch(invoices)
+                    audit = verify_invoice_batch(invoices, args.get("structuring_threshold_usd"))
                 except (ValueError, KeyError, TypeError) as exc:
                     self._send(
                         HTTPStatus.BAD_REQUEST,
@@ -409,17 +522,20 @@ def make_handler(store: MeteredStore, webhook_secret: str, payment_link: str) ->
                 return
 
             if path == "/v1/webhooks/stripe":
-                sig = self.headers.get("X-Stripe-Signature", "")
+                if not webhook_secret.strip():
+                    self._send(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Stripe webhook secret not configured"})
+                    return
+                sig = self.headers.get("Stripe-Signature") or self.headers.get("X-Stripe-Signature", "")
                 if not verify_stripe_hmac(raw, sig, webhook_secret):
                     self._send(HTTPStatus.UNAUTHORIZED, {"error": "Invalid webhook signature"})
                     return
                 ev = json.loads(raw.decode("utf-8"))
-                api_key = str(ev.get("api_key", "")).strip()
+                api_key, tier, customer_id = extract_stripe_upgrade_fields(ev)
                 if not api_key:
                     self._send(HTTPStatus.BAD_REQUEST, {"error": "Missing api_key"})
                     return
-                store.upgrade_key(api_key, tier=str(ev.get("tier", "pro_monthly")), customer_id=str(ev.get("customer_id", "")))
-                self._send(HTTPStatus.OK, {"upgraded": True, "api_key": api_key})
+                store.upgrade_key(api_key, tier=tier, customer_id=customer_id)
+                self._send(HTTPStatus.OK, {"upgraded": True, "api_key": api_key, "tier": tier})
                 return
 
             if path == "/v1/verify":
@@ -438,7 +554,7 @@ def make_handler(store: MeteredStore, webhook_secret: str, payment_link: str) ->
                             },
                         )
                         return
-                    result = verify_invoice_batch(invoices)
+                    result = verify_invoice_batch(invoices, body.get("structuring_threshold_usd"))
                     self._send(HTTPStatus.OK, {"meter": meter, "audit": result})
                 except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
                     self._send(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
@@ -449,16 +565,22 @@ def make_handler(store: MeteredStore, webhook_secret: str, payment_link: str) ->
     return Handler
 
 
-def create_server(host: str = "127.0.0.1", port: int = 8088, db_path: Path | None = None, webhook_secret: str | None = None) -> ThreadingHTTPServer:
+def create_server(
+    host: str = "127.0.0.1",
+    port: int = 8088,
+    db_path: Path | None = None,
+    webhook_secret: str | None = None,
+    payment_link: str | None = None,
+) -> ThreadingHTTPServer:
     resolved_db = db_path or (Path(__file__).resolve().parent / "data" / "meter.db")
-    secret = webhook_secret or os.environ.get("STRIPE_WEBHOOK_SECRET", "whsec_local_dev_only")
-    link = os.environ.get("STRIPE_PAYMENT_LINK", "https://buy.stripe.com/configure_live_link")
+    secret = os.environ.get("STRIPE_WEBHOOK_SECRET", "") if webhook_secret is None else webhook_secret
+    link = payment_link or os.environ.get("STRIPE_PAYMENT_LINK", "https://subvenyx.com/notes/Talmorix.html")
     return ThreadingHTTPServer((host, port), make_handler(MeteredStore(resolved_db), secret, link))
 
 
-def run_cli(audit_file: Path, out_file: Path | None = None) -> int:
+def run_cli(audit_file: Path, out_file: Path | None = None, threshold_usd: str | None = None) -> int:
     invoices = load_invoices_from_file(audit_file)
-    report = verify_invoice_batch(invoices)
+    report = verify_invoice_batch(invoices, structuring_threshold_usd=threshold_usd)
     rendered = json.dumps(report, indent=2)
     print(rendered)
     if out_file is not None:
@@ -468,13 +590,14 @@ def run_cli(audit_file: Path, out_file: Path | None = None) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="128-bit Invoice Audit REST/MCP Micro-SaaS and CI CLI")
+    parser = argparse.ArgumentParser(description="Talmorix 128-bit Invoice Audit MCP Server and CI CLI")
     parser.add_argument("--audit-file", type=Path, help="Run offline invoice audit against JSON or CSV file")
     parser.add_argument("--out", type=Path, help="Optional JSON report output file")
+    parser.add_argument("--structuring-threshold", type=str, default=None, help="Approval threshold in USD for split-invoice alerts")
     args = parser.parse_args(argv)
 
     if args.audit_file is not None:
-        return run_cli(args.audit_file, args.out)
+        return run_cli(args.audit_file, args.out, args.structuring_threshold)
 
     srv = create_server(host="0.0.0.0" if os.environ.get("PORT") else "127.0.0.1", port=int(os.environ.get("PORT", "8088")))
     srv.serve_forever()
