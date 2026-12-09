@@ -22,5 +22,5 @@ jobs:
       - run: pytest -q
       - name: Smoke test CLI clean fixture
         run: |
-          python3 -c 'import json; open("sample.json","w").write(json.dumps([{"id":"INV-1","vendor":"Acme","total_usd":"120.00","debit_usd":"120.00","credit_usd":"120.00","tin_verified":true,"line_items":[{"qty":3,"unit_price_usd":"40.00"}]}]))'
+          python3 -c 'import json; open("sample.json","w").write(json.dumps([{"id":"INV-1","vendor":"Acme","total_usd":"120.00","debit_usd":"120.00","credit_usd":"120.00","tin_verified":True,"line_items":[{"qty":3,"unit_price_usd":"40.00"}]}]))'
           python3 app.py --audit-file sample.json --out sample_report.json
