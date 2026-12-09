@@ -1,0 +1,16 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
+  "name": "io.github.nahianakhtar/talmorix",
+  "description": "Automated Invoice Auditing and Micro Dollar Ledger Reconciliation over MCP",
+  "version": "1.0.0",
+  "repository": {
+    "url": "https://github.com/nahianakhtar/Talmorix",
+    "source": "github"
+  },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "http://127.0.0.1:8088/mcp"
+    }
+  ]
+}

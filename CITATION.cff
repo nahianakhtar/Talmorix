@@ -1,0 +1,14 @@
+cff-version: 1.2.0
+message: "If you use Talmorix in research, benchmarks, or production software, please cite it as below."
+type: software
+title: "Talmorix: Deterministic Invoice Audit and Double Entry Reconciliation Server"
+version: 1.0.0
+date-released: "2026-12-08"
+license: Apache-2.0
+url: "https://subvenyx.com/notes/Talmorix.html"
+repository-code: "https://github.com/nahianakhtar/Talmorix"
+authors:
+  - family-names: "Akhtar"
+    given-names: "Nahian"
+    affiliation: "Subvenyx Systems International"
+    email: "ceo@subvenyx.com"
